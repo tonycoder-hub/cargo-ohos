@@ -1,15 +1,21 @@
+mod attestation;
 mod build_env;
+mod certificate_error;
+mod download;
+mod emulator;
 mod prebuilt;
+mod rustup;
 mod sdk;
 mod target;
 mod toolchain;
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
-use std::path::PathBuf;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::builder::PossibleValuesParser;
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 
 use build_env::BuildEnv;
 use target::Target;
@@ -39,8 +45,58 @@ enum Cmd {
         #[arg(long, value_enum, default_value_t = Format::Json)]
         format: Format,
     },
+    /// Download and set up the OpenHarmony toolchain.
+    Init {
+        #[command(subcommand)]
+        command: InitCmd,
+    },
+    /// Run OpenHarmony emulators in QEMU.
+    Emulator {
+        #[command(subcommand)]
+        command: emulator::EmulatorCmd,
+    },
     #[command(external_subcommand)]
     Cargo(Vec<OsString>),
+}
+
+#[derive(Subcommand)]
+enum InitCmd {
+    /// Download and cache the OpenHarmony SDK.
+    #[command(group(ArgGroup::new("release").required(true).args(["version", "api", "list"])))]
+    Sdk {
+        /// OpenHarmony SDK version (or prefix), e.g. `6.0.0.1`.
+        #[arg(long, value_name = "VERSION")]
+        version: Option<String>,
+        /// OpenHarmony API level, e.g. `20`. Installs the newest SDK providing it.
+        #[arg(long, value_name = "LEVEL")]
+        api: Option<u32>,
+        /// List the SDK versions the mirror publishes and exit.
+        #[arg(long)]
+        list: bool,
+        /// SDK components to install, comma separated, or `all` (the default).
+        /// hvigor refuses to build unless every component is present, so narrowing
+        /// this only suits a cross-compile: `native`, which is always needed, holds
+        /// the clang toolchain and the sysroot, `toolchains` holds `hdc`.
+        #[arg(
+            long,
+            value_name = "COMPONENTS",
+            value_delimiter = ',',
+            default_value = sdk::ALL_COMPONENTS,
+            value_parser = PossibleValuesParser::new(
+                [sdk::ALL_COMPONENTS].into_iter().chain(sdk::COMPONENTS.iter().copied())
+            )
+        )]
+        components: Vec<String>,
+    },
+    /// Download and cache the OpenHarmony emulator image of the host's architecture for QEMU.
+    Emulator {
+        /// The device type the image is built for.
+        #[arg(long, value_enum, default_value_t = emulator::Device::Phone)]
+        device: emulator::Device,
+        /// List the images this version of cargo-ohos can install and exit.
+        #[arg(long, conflicts_with = "device")]
+        list: bool,
+    },
 }
 
 #[derive(Args, Default)]
@@ -71,6 +127,9 @@ struct CliOptions {
     /// is below N.
     #[arg(long, value_name = "N")]
     min_api: Option<u32>,
+    /// `--emulator[=NAME]`, which only the cargo commands running target binaries take.
+    #[arg(skip)]
+    emulator: Option<Option<String>>,
 }
 
 #[derive(Copy, Clone, ValueEnum)]
@@ -87,6 +146,8 @@ struct Options {
     download_prebuilt: Option<String>,
     no_inline_flags: bool,
     min_api: Option<u32>,
+    emulator: Option<Option<String>>,
+    manifest_path: Option<PathBuf>,
 }
 
 impl TryFrom<CliOptions> for Options {
@@ -111,6 +172,8 @@ impl TryFrom<CliOptions> for Options {
             download_prebuilt,
             no_inline_flags: cli.no_inline_flags,
             min_api: cli.min_api,
+            emulator: cli.emulator,
+            manifest_path: None,
         })
     }
 }
@@ -153,6 +216,7 @@ impl Options {
             None => self.llvm.clone(),
         };
         config.no_inline_flags = self.no_inline_flags;
+        config.manifest_path = self.manifest_path.clone();
         let build_env = build_env::derive(&config).map_err(|e| e.to_string())?;
         check_min_api(&build_env.sdk, self.min_api)?;
         Ok(build_env)
@@ -218,6 +282,14 @@ fn cargo_commands_help() -> String {
 }
 
 const TEST_RUNNER: &str = "ohos-test-runner";
+/// Tells the test runner which device to run on.
+pub const TEST_RUNNER_HDC_TARGET: &str = "OHOS_TEST_RUNNER_HDC_TARGET";
+/// Tells the test runner which hdc server to use, which cannot reach a local emulator.
+const TEST_RUNNER_HDC_SERVER: &str = "OHOS_TEST_RUNNER_HDC_SERVER";
+/// Tells the test runner which libraries to send to the device alongside the binary.
+const TEST_RUNNER_RUNTIME_LIBRARIES: &str = "OHOS_TEST_RUNNER_RUNTIME_LIBRARIES";
+/// Major, minor, patch.
+const REQUIRED_TEST_RUNNER_VERSION: (u64, u64, u64) = (0, 1, 5);
 
 fn run(cli: Cli) -> Result<ExitCode, String> {
     let args = match cli.command {
@@ -227,6 +299,11 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             emit(&build_env, format);
             return Ok(ExitCode::SUCCESS);
         }
+        Cmd::Init { command } => {
+            run_init(command)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Cmd::Emulator { command } => return emulator::run(command),
         Cmd::Cargo(args) => args,
     };
     let (options, rest) = split_cargo_args(args)?;
@@ -247,27 +324,71 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         print_ohos_options_help(&name);
         return Ok(code);
     }
+    if options.emulator.is_some() && !runs_target_binaries(&name, &rest) {
+        if !takes_emulator(&name) {
+            return Err(format!(
+                "`--emulator` picks where `cargo ohos run`, `test` and `bench` run the binaries, \
+                 and `cargo ohos {name}` runs none"
+            ));
+        }
+        eprintln!("note: ignoring `--emulator`, as `--no-run` runs no binaries");
+    }
 
-    let options = Options::try_from(options)?;
+    let mut options = Options::try_from(options)?;
+    options.manifest_path = manifest_path(&rest);
     let mut build_env = options.derive_build_env()?;
+    rustup::ensure_target(&build_env.target.rust_triple)?;
 
     let runner_var = format!(
         "CARGO_TARGET_{}_RUNNER",
         build_env.target.rust_triple_upper()
     );
-    if runs_target_binaries(&name, &rest) && std::env::var_os(&runner_var).is_none() {
-        match find_in_path(TEST_RUNNER) {
-            Some(runner) => {
+    if runs_target_binaries(&name, &rest) {
+        let runner = match std::env::var_os(&runner_var) {
+            // The runner is the user's choice, we only recognize our own to version-check it.
+            Some(configured) => configured_test_runner(&configured),
+            None => {
+                let Some(runner) = find_in_path(TEST_RUNNER) else {
+                    return Err(format!(
+                        "`cargo ohos {name}` runs binaries on a connected device, which needs \
+                         `{TEST_RUNNER}`. Install it with `cargo install --locked {TEST_RUNNER}`."
+                    ));
+                };
                 build_env
                     .env
                     .insert(runner_var, runner.to_string_lossy().into_owned());
+                Some(runner)
             }
-            None => {
+        };
+        if let Some(runner) = &runner {
+            check_test_runner_version(runner)?;
+        }
+        let requested = options.emulator.as_ref().map(Option::as_deref);
+        match (requested, hdc_device_configured()) {
+            (Some(_), Some(variable)) => {
                 return Err(format!(
-                    "`cargo ohos {name}` runs binaries on a connected device, which needs \
-                     `{TEST_RUNNER}`. Install it with `cargo install --locked {TEST_RUNNER}`."
+                    "`--emulator` conflicts with ${variable}, which selects the device already"
                 ))
             }
+            (requested, None) => {
+                if let Some(key) = emulator::select_for_target(build_env.target.arch, requested)? {
+                    build_env.env.insert(TEST_RUNNER_HDC_TARGET.to_owned(), key);
+                }
+            }
+            (None, Some(_)) => {}
+        }
+        if !build_env.runtime_libraries.is_empty() {
+            let paths = build_env
+                .runtime_libraries
+                .iter()
+                .map(|library| &library.path);
+            let value = std::env::join_paths(paths).map_err(|source| {
+                format!("The runtime library paths cannot be joined for the test runner: {source}")
+            })?;
+            build_env.env.insert(
+                TEST_RUNNER_RUNTIME_LIBRARIES.to_owned(),
+                value.to_string_lossy().into_owned(),
+            );
         }
     }
 
@@ -282,6 +403,105 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
     spawn(Some(&build_env), &argv)
 }
 
+fn run_init(command: InitCmd) -> Result<(), String> {
+    match command {
+        InitCmd::Sdk {
+            version,
+            api,
+            list,
+            components,
+        } => {
+            if list {
+                return print_sdk_versions();
+            }
+            let request = match (version, api) {
+                (Some(version), _) => sdk::Request::Version(version),
+                (None, Some(api)) => sdk::Request::Api(api),
+                (None, None) => unreachable!("clap requires --version, --api or --list"),
+            };
+            let sdk = sdk::Sdk::download(&request, &sdk::Components::new(components))?;
+            print_sdk_instructions(&sdk);
+            Ok(())
+        }
+        InitCmd::Emulator { device, list } => emulator::init(device, list),
+    }
+}
+
+fn print_sdk_versions() -> Result<(), String> {
+    println!("{:<10} API LEVEL", "VERSION");
+    for (version, api) in sdk::available()? {
+        let api = api.map_or_else(|| "unknown".to_owned(), |api| api.to_string());
+        println!("{version:<10} {api}");
+    }
+    Ok(())
+}
+
+fn print_sdk_instructions(sdk: &sdk::Sdk) {
+    let native = sdk.native_root.display();
+    match (&sdk.version, sdk.api_version) {
+        (Some(version), Some(api)) => {
+            println!("OpenHarmony SDK {version} (API {api}) installed at:")
+        }
+        _ => println!("OpenHarmony SDK installed at:"),
+    }
+    println!("  {native}");
+    println!();
+    let selected = sdk::Sdk::discover(None).ok().map(|sdk| sdk.native_root);
+    println!("{}", selection_note(&sdk.native_root, selected.as_deref()));
+    print_env_hint("OHOS_SDK_NATIVE", &sdk.native_root);
+    if let Some(root) = ohos_base_sdk_home(sdk) {
+        println!();
+        println!("hvigor wants the SDK root to package OpenHarmony apps:");
+        print_env_hint("OHOS_BASE_SDK_HOME", &root);
+    }
+    println!();
+    println!("Or pass it on each invocation with:");
+    println!("  cargo ohos build --sdk \"{native}\"");
+}
+
+/// How to use the SDK at `installed`, given the SDK cargo-ohos currently `selected`, if any.
+fn selection_note(installed: &Path, selected: Option<&Path>) -> String {
+    match selected {
+        Some(selected) if selected == installed => {
+            "cargo-ohos will pick this up on its own. To point other tools at it:".to_owned()
+        }
+        Some(selected) => format!(
+            "cargo-ohos currently selects the SDK at {}. To use this one instead, set \
+             OHOS_SDK_NATIVE:",
+            selected.display()
+        ),
+        None => "To use it, set OHOS_SDK_NATIVE:".to_owned(),
+    }
+}
+
+fn print_env_hint(name: &str, value: &Path) {
+    let value = value.display().to_string();
+    if cfg!(windows) {
+        // PowerShell escapes a quote in a single-quoted string by doubling it.
+        let quoted = value.replace('\'', "''");
+        println!(
+            "  PowerShell:   [Environment]::SetEnvironmentVariable('{name}', '{quoted}', 'User')"
+        );
+        println!("  cmd.exe:      setx {name} \"{value}\"");
+        println!("  this session: $env:{name} = '{quoted}'");
+    } else {
+        println!("  add to your shell profile: export {name}=\"{value}\"");
+    }
+}
+
+/// hvigor looks for `<root>/<api level>/<component>` and ignores components that
+/// sit anywhere else, which is the layout `init sdk` writes. The hint is only
+/// worth printing once the components an app build needs are actually there.
+fn ohos_base_sdk_home(sdk: &sdk::Sdk) -> Option<PathBuf> {
+    let api_level_dir = sdk.native_root.parent()?;
+    sdk::COMPONENTS
+        .iter()
+        .all(|component| api_level_dir.join(component).is_dir())
+        .then(|| api_level_dir.parent())
+        .flatten()
+        .map(Path::to_path_buf)
+}
+
 fn wants_cargo_help(rest: &[OsString]) -> bool {
     rest.iter()
         .take_while(|arg| arg.as_os_str() != "--")
@@ -292,18 +512,97 @@ fn print_ohos_options_help(name: &str) {
     let mut cmd = CliOptions::augment_args(clap::Command::new("cargo-ohos"))
         .disable_help_flag(true)
         .help_template("{options}");
+    if takes_emulator(name) {
+        cmd = cmd.arg(
+            clap::Arg::new("emulator")
+                .long("emulator")
+                .value_name("NAME")
+                .num_args(0..=1)
+                .require_equals(true)
+                .help(
+                    "Run the binaries on this emulator, which is started if need be. Without \
+                     the option, they run on the only connected device or running emulator of \
+                     the target's architecture, unless $OHOS_TEST_RUNNER_HDC_TARGET selects a \
+                     device. Of several, you are asked to pick one.",
+                ),
+        );
+    }
     println!(
         "\nOptions handled by `cargo ohos {name}` itself and not passed on to cargo:\n{}",
         cmd.render_help()
     );
 }
 
-fn runs_target_binaries(name: &str, rest: &[OsString]) -> bool {
+/// Whether the cargo subcommand `name` can run target binaries, and so takes `--emulator`.
+fn takes_emulator(name: &str) -> bool {
     matches!(name, "r" | "run" | "t" | "test" | "bench")
+}
+
+fn runs_target_binaries(name: &str, rest: &[OsString]) -> bool {
+    takes_emulator(name)
         && !rest
             .iter()
             .take_while(|arg| arg.as_os_str() != "--")
             .any(|arg| arg == "--no-run" || arg == "--help" || arg == "-h")
+}
+
+/// The variable selecting the device or hdc server for the test runner, if the user set one.
+fn hdc_device_configured() -> Option<&'static str> {
+    [TEST_RUNNER_HDC_TARGET, TEST_RUNNER_HDC_SERVER]
+        .into_iter()
+        .find(|variable| std::env::var_os(variable).is_some_and(|value| !value.is_empty()))
+}
+
+/// The configured runner, if it is an `ohos-test-runner` we can version-check.
+///
+/// Cargo reads the variable as a command line, so the program is the first word.
+fn configured_test_runner(configured: &OsStr) -> Option<PathBuf> {
+    let program = PathBuf::from(configured.to_str()?.split_whitespace().next()?);
+    (program.file_stem()? == TEST_RUNNER).then_some(program)
+}
+
+/// Rejects a test runner older than [`REQUIRED_TEST_RUNNER_VERSION`].
+///
+/// Older runners ignore the runtime libraries and leave them on the host, so a binary linked
+/// with an external toolchain either fails to start with `symbol not found` errors, or happens
+/// to work against the device's own C++ runtime.
+fn check_test_runner_version(runner: &Path) -> Result<(), String> {
+    let (major, minor, patch) = REQUIRED_TEST_RUNNER_VERSION;
+    let reason = format!(
+        "`cargo ohos` requires {TEST_RUNNER} {major}.{minor}.{patch} or newer. Update it with \
+         `cargo install --locked {TEST_RUNNER}`."
+    );
+    let found = Command::new(runner)
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| parse_version(&String::from_utf8_lossy(&output.stdout)));
+    match found {
+        // Versions before 0.1.2 do not support `--version`.
+        None => Err(format!(
+            "Could not determine the version of `{}`: {reason}",
+            runner.display()
+        )),
+        Some(found) if found < REQUIRED_TEST_RUNNER_VERSION => {
+            let (major, minor, patch) = found;
+            Err(format!(
+                "`{}` is version {major}.{minor}.{patch}: {reason}",
+                runner.display()
+            ))
+        }
+        Some(_) => Ok(()),
+    }
+}
+
+/// Parses the version out of a `<program> <version>` line, ignoring any pre-release suffix.
+fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
+    let token = text.lines().next()?.split_whitespace().next_back()?;
+    let mut components = token.split(['-', '+']).next()?.split('.');
+    let major = components.next()?.parse().ok()?;
+    let minor = components.next()?.parse().ok()?;
+    let patch = components.next().unwrap_or("0").parse().ok()?;
+    components.next().is_none().then_some((major, minor, patch))
 }
 
 fn find_in_path(name: &str) -> Option<PathBuf> {
@@ -348,6 +647,7 @@ fn split_cargo_args(args: Vec<OsString>) -> Result<(CliOptions, Vec<OsString>), 
                     Some(take("--download-prebuilt")?.to_string_lossy().into_owned())
             }
             "--no-inline-flags" => options.no_inline_flags = true,
+            "--emulator" => options.emulator = Some(None),
             "--min-api" => {
                 options.min_api = Some(parse_min_api(&take("--min-api")?.to_string_lossy())?)
             }
@@ -358,6 +658,8 @@ fn split_cargo_args(args: Vec<OsString>) -> Result<(CliOptions, Vec<OsString>), 
                     options.download_prebuilt = Some(v.to_owned());
                 } else if let Some(v) = text.strip_prefix("--min-api=") {
                     options.min_api = Some(parse_min_api(v)?);
+                } else if let Some(v) = text.strip_prefix("--emulator=") {
+                    options.emulator = Some(Some(v.to_owned()));
                 } else {
                     rest.push(arg);
                 }
@@ -366,6 +668,23 @@ fn split_cargo_args(args: Vec<OsString>) -> Result<(CliOptions, Vec<OsString>), 
     }
 
     Ok((options, rest))
+}
+
+/// The `--manifest-path` of the cargo command line, if any.
+fn manifest_path(cargo_args: &[OsString]) -> Option<PathBuf> {
+    let mut args = cargo_args.iter().take_while(|arg| *arg != "--");
+    while let Some(arg) = args.next() {
+        if arg == "--manifest-path" {
+            return args.next().map(PathBuf::from);
+        }
+        if let Some(path) = arg
+            .to_str()
+            .and_then(|a| a.strip_prefix("--manifest-path="))
+        {
+            return Some(PathBuf::from(path));
+        }
+    }
+    None
 }
 
 fn parse_min_api(value: &str) -> Result<u32, String> {
@@ -505,6 +824,7 @@ fn emit(build_env: &BuildEnv, format: Format) {
                 "target": build_env.target,
                 "toolchain": build_env.toolchain,
                 "flags": build_env.flags,
+                "runtime_libraries": build_env.runtime_libraries,
                 "env": env,
             });
             println!(
@@ -555,6 +875,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn says_how_to_switch_to_the_installed_sdk() {
+        let installed = Path::new("/cache/ohos-sdk/6.1/linux/23/native");
+
+        let note = selection_note(installed, Some(installed));
+        assert!(note.starts_with("cargo-ohos will pick this up"), "{note}");
+
+        let note = selection_note(installed, Some(Path::new("/opt/sdk/native")));
+        assert!(
+            note.contains("currently selects the SDK at /opt/sdk/native"),
+            "{note}"
+        );
+        assert!(note.contains("set OHOS_SDK_NATIVE"), "{note}");
+
+        let note = selection_note(installed, None);
+        assert!(note.contains("set OHOS_SDK_NATIVE"), "{note}");
+    }
+
+    #[test]
+    fn parses_tool_version_output() {
+        assert_eq!(parse_version("ohos-test-runner 0.1.5\n"), Some((0, 1, 5)));
+        assert_eq!(
+            parse_version("ohos-test-runner 1.2.3-rc.1"),
+            Some((1, 2, 3))
+        );
+        assert_eq!(parse_version("ohos-test-runner 0.2"), Some((0, 2, 0)));
+    }
+
+    #[test]
+    fn rejects_unparseable_version_output() {
+        for text in [
+            "",
+            "Binary not found: --version",
+            "tool 0.1.5.2",
+            "tool next",
+        ] {
+            assert_eq!(parse_version(text), None, "text: {text}");
+        }
+    }
+
+    #[test]
+    fn orders_versions_against_the_requirement() {
+        assert!(parse_version("t 0.1.4").unwrap() < REQUIRED_TEST_RUNNER_VERSION);
+        assert!(parse_version("t 0.1.5").unwrap() >= REQUIRED_TEST_RUNNER_VERSION);
+        assert!(parse_version("t 0.2.0").unwrap() >= REQUIRED_TEST_RUNNER_VERSION);
+    }
+
+    #[test]
+    fn recognizes_only_our_own_configured_runner() {
+        let runner = |value: &str| configured_test_runner(OsStr::new(value));
+
+        assert_eq!(
+            runner("/opt/bin/ohos-test-runner"),
+            Some(PathBuf::from("/opt/bin/ohos-test-runner"))
+        );
+        // Cargo reads the variable as a command line.
+        assert_eq!(
+            runner("ohos-test-runner --flag"),
+            Some(PathBuf::from("ohos-test-runner"))
+        );
+        assert_eq!(runner("qemu-aarch64"), None);
+    }
+
+    #[test]
     fn split_stops_at_double_dash() {
         let args: Vec<OsString> = [
             "test", "-t", "aarch64", "--", "--target", "foo", "--sdk", "x",
@@ -571,6 +954,27 @@ mod tests {
     }
 
     #[test]
+    fn manifest_path_is_taken_from_the_cargo_arguments() {
+        let manifest_path =
+            |args: &[&str]| manifest_path(&args.iter().map(OsString::from).collect::<Vec<_>>());
+
+        assert_eq!(
+            manifest_path(&["build", "--manifest-path", "a/Cargo.toml"]),
+            Some(PathBuf::from("a/Cargo.toml"))
+        );
+        assert_eq!(
+            manifest_path(&["build", "--manifest-path=a/Cargo.toml", "--release"]),
+            Some(PathBuf::from("a/Cargo.toml"))
+        );
+        assert_eq!(manifest_path(&["build", "--release"]), None);
+        // Behind the separator it belongs to the binary cargo runs.
+        assert_eq!(
+            manifest_path(&["run", "--", "--manifest-path", "a/Cargo.toml"]),
+            None
+        );
+    }
+
+    #[test]
     fn split_takes_llvm_and_inline_options() {
         let args: Vec<OsString> = ["build", "--llvm", "/toolchains/llvm", "--no-inline-flags"]
             .iter()
@@ -583,6 +987,19 @@ mod tests {
         );
         assert!(options.no_inline_flags);
         assert_eq!(rest, [OsString::from("build")]);
+    }
+
+    #[test]
+    fn split_takes_the_emulator() {
+        let (options, rest) =
+            split_cargo_args(["test", "--emulator"].map(OsString::from).to_vec()).unwrap();
+        assert_eq!(options.emulator, Some(None));
+        assert_eq!(rest, [OsString::from("test")]);
+
+        let args = ["test", "--emulator=arm", "--", "--emulator"].map(OsString::from);
+        let (options, rest) = split_cargo_args(args.to_vec()).unwrap();
+        assert_eq!(options.emulator, Some(Some("arm".to_owned())));
+        assert_eq!(rest, ["test", "--", "--emulator"].map(OsString::from));
     }
 
     #[test]
@@ -608,6 +1025,7 @@ mod tests {
             llvm_root: PathBuf::from("/sdk/native/llvm"),
             llvm_bin: PathBuf::from("/sdk/native/llvm/bin"),
             cmake: None,
+            ninja: None,
             cmake_toolchain_file: None,
             api_version,
             version: None,

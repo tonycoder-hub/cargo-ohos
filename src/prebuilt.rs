@@ -1,36 +1,18 @@
-use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::time::Duration;
 
-use flate2::read::GzDecoder;
-use fs4::FileExt;
-use serde::Deserialize;
-use sha2::{Digest, Sha256};
+use crate::attestation;
+use crate::download;
 
 const RELEASES_URL: &str =
     "https://api.github.com/repos/openharmony-rs/ohos-llvm-toolchains/releases?per_page=100";
-const RELEASE_REPOSITORY: &str = "openharmony-rs/ohos-llvm-toolchains";
-const SIGNER_WORKFLOW: &str = "openharmony-rs/ohos-llvm-toolchains/.github/workflows/mirror.yml";
-const USER_AGENT: &str = concat!("cargo-ohos/", env!("CARGO_PKG_VERSION"));
-const COMPLETE_MARKER: &str = ".cargo-ohos-complete";
-const RELEASE_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
-
-#[derive(Clone, Debug, Deserialize)]
-struct Asset {
-    name: String,
-    browser_download_url: String,
-    digest: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Release {
-    tag_name: String,
-    draft: bool,
-    assets: Vec<Asset>,
-}
+const SIGNER: attestation::Signer = attestation::Signer {
+    repository: "openharmony-rs/ohos-llvm-toolchains",
+    workflow: "openharmony-rs/ohos-llvm-toolchains/.github/workflows/mirror.yml",
+};
+const CACHE_SUBDIR: &str = "ohos-llvm";
+/// The toolchain releases of the mirror when this version of cargo-ohos was made, in the shape
+/// of `RELEASES_URL`'s response. `just update-prebuilt-releases` regenerates it.
+const KNOWN_RELEASES: &str = include_str!("prebuilt-releases.json");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Host {
@@ -42,105 +24,48 @@ struct Host {
 struct Selection {
     version: String,
     host: Host,
-    asset: Asset,
+    asset: download::Asset,
     sha256: String,
 }
 
 pub fn resolve(requested: &str) -> Result<PathBuf, String> {
     validate_version(requested)?;
-    let releases = releases()?;
-    let selection = select(
-        releases,
+    let selection = select_known_or(
         requested,
         std::env::consts::OS,
         std::env::consts::ARCH,
+        || {
+            eprintln!(
+                "note: looking up the prebuilt OpenHarmony LLVM releases matching `{requested}` on GitHub"
+            );
+            download::releases(RELEASES_URL, CACHE_SUBDIR)
+        },
     )?;
     install(&selection)
 }
 
-fn releases() -> Result<Vec<Release>, String> {
-    let root = cache_root();
-    std::fs::create_dir_all(&root)
-        .map_err(|e| format!("could not create {}: {e}", root.display()))?;
-    let cache = root.join("releases.json");
-    let lock_path = root.join("releases.lock");
-    let lock = open_lock(&lock_path)?;
-    FileExt::lock(&lock).map_err(|e| format!("could not lock {}: {e}", lock_path.display()))?;
+fn known_releases() -> Vec<download::Release> {
+    serde_json::from_str(KNOWN_RELEASES).expect("the built-in prebuilt LLVM releases are valid")
+}
 
-    if cache_is_fresh(&cache) {
-        if let Ok(releases) = read_cached_releases(&cache) {
-            return Ok(releases);
-        }
+/// Select from the releases built into cargo-ohos, so that the versions they cover need no
+/// network access once installed, and resolve to the same toolchain for a given cargo-ohos.
+/// Only if none of them has a toolchain for the host are the releases from `online` used.
+fn select_known_or(
+    requested: &str,
+    os: &str,
+    arch: &str,
+    online: impl FnOnce() -> Result<Vec<download::Release>, String>,
+) -> Result<Selection, String> {
+    match select(known_releases(), requested, os, arch) {
+        Ok(selection) => Ok(selection),
+        Err(error) if host(os, arch).is_none() => Err(error),
+        Err(_) => select(online()?, requested, os, arch),
     }
-
-    match fetch_release_json() {
-        Ok(json) => {
-            let releases = parse_releases(&json, RELEASES_URL)?;
-            std::fs::write(&cache, json)
-                .map_err(|e| format!("could not write {}: {e}", cache.display()))?;
-            Ok(releases)
-        }
-        Err(network_error) => match read_cached_releases(&cache) {
-            Ok(releases) => {
-                eprintln!(
-                    "warning: {network_error}; using cached GitHub release metadata from {}",
-                    cache.display()
-                );
-                Ok(releases)
-            }
-            Err(_) => Err(network_error),
-        },
-    }
-}
-
-fn fetch_release_json() -> Result<String, String> {
-    let response = request(RELEASES_URL)?;
-    let (_, body) = response.into_parts();
-    let mut json = String::new();
-    body.into_reader()
-        .read_to_string(&mut json)
-        .map_err(|e| format!("could not read response from {RELEASES_URL}: {e}"))?;
-    Ok(json)
-}
-
-fn read_cached_releases(path: &Path) -> Result<Vec<Release>, String> {
-    let json = std::fs::read_to_string(path)
-        .map_err(|e| format!("could not read {}: {e}", path.display()))?;
-    parse_releases(&json, &path.display().to_string())
-}
-
-fn parse_releases(json: &str, source: &str) -> Result<Vec<Release>, String> {
-    serde_json::from_str(json).map_err(|e| format!("invalid release metadata from {source}: {e}"))
-}
-
-fn cache_is_fresh(path: &Path) -> bool {
-    path.metadata()
-        .and_then(|metadata| metadata.modified())
-        .and_then(|modified| modified.elapsed().map_err(std::io::Error::other))
-        .is_ok_and(|age| age <= RELEASE_CACHE_TTL)
-}
-
-fn request(url: &str) -> Result<ureq::http::Response<ureq::Body>, String> {
-    let mut request = ureq::get(url)
-        .header("User-Agent", USER_AGENT)
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28");
-    if let Ok(token) = std::env::var("GITHUB_TOKEN") {
-        if !token.is_empty() && url.starts_with("https://api.github.com/") {
-            request = request.header("Authorization", format!("Bearer {token}"));
-        }
-    }
-    request
-        .call()
-        .map_err(|e| format!("request to {url} failed: {e}"))
 }
 
 pub fn validate_version(version: &str) -> Result<(), String> {
-    if version.is_empty()
-        || !version
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-    {
+    if !download::is_safe_component(version) {
         return Err(format!(
             "invalid prebuilt LLVM version `{version}`; expected a version such as `19` or `19.1.4-79830f`"
         ));
@@ -149,7 +74,7 @@ pub fn validate_version(version: &str) -> Result<(), String> {
 }
 
 fn select(
-    releases: Vec<Release>,
+    releases: Vec<download::Release>,
     requested: &str,
     os: &str,
     arch: &str,
@@ -157,24 +82,11 @@ fn select(
     let host = host(os, arch).ok_or_else(|| {
         format!("prebuilt OpenHarmony LLVM toolchains are not available for host {os}-{arch}")
     })?;
-    let release = releases
-        .into_iter()
-        .find(|release| {
-            !release.draft
-                && release
-                    .tag_name
-                    .strip_prefix("toolchain-")
-                    .is_some_and(|version| version_matches(requested, version))
-        })
+    let (release, version) = download::select_release(releases, "toolchain-", requested)
         .ok_or_else(|| {
             format!("no prebuilt OpenHarmony LLVM release matches version `{requested}`")
         })?;
-    let version = release
-        .tag_name
-        .strip_prefix("toolchain-")
-        .expect("selected release has the toolchain prefix")
-        .to_owned();
-    if !is_safe_component(&version) {
+    if !download::is_safe_component(&version) {
         return Err(format!(
             "release `{}` has an unsafe version name",
             release.tag_name
@@ -190,33 +102,14 @@ fn select(
                 release.tag_name, host.id
             )
         })?;
-    let sha256 = asset
-        .digest
-        .as_deref()
-        .and_then(|digest| digest.strip_prefix("sha256:"))
-        .filter(|digest| digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or_else(|| format!("asset `{}` has no valid SHA-256 digest", asset.name))?
-        .to_ascii_lowercase();
+    let sha256 = download::sha256_digest(&asset)
+        .ok_or_else(|| format!("asset `{}` has no valid SHA-256 digest", asset.name))?;
     Ok(Selection {
         version,
         host,
         asset,
         sha256,
     })
-}
-
-fn version_matches(requested: &str, candidate: &str) -> bool {
-    candidate == requested
-        || candidate
-            .strip_prefix(requested)
-            .is_some_and(|suffix| suffix.starts_with('.') || suffix.starts_with('-'))
-}
-
-fn is_safe_component(value: &str) -> bool {
-    !value.is_empty()
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
 fn host(os: &str, arch: &str) -> Option<Host> {
@@ -242,13 +135,12 @@ fn host(os: &str, arch: &str) -> Option<Host> {
 }
 
 fn install(selection: &Selection) -> Result<PathBuf, String> {
-    let root = cache_root();
+    let root = download::cache_root(CACHE_SUBDIR);
     std::fs::create_dir_all(&root)
         .map_err(|e| format!("could not create {}: {e}", root.display()))?;
 
-    let lock_path = root.join(format!("{}-{}.lock", selection.version, selection.host.id));
-    let lock = open_lock(&lock_path)?;
-    FileExt::lock(&lock).map_err(|e| format!("could not lock {}: {e}", lock_path.display()))?;
+    let _lock =
+        download::lock(&root.join(format!("{}-{}.lock", selection.version, selection.host.id)))?;
 
     let install_dir = root
         .join(&selection.version)
@@ -256,7 +148,7 @@ fn install(selection: &Selection) -> Result<PathBuf, String> {
         .join("llvm");
     let marker = format!("{}\n{}\n", selection.asset.name, selection.sha256);
     if looks_like_toolchain(&install_dir)
-        && std::fs::read_to_string(install_dir.join(COMPLETE_MARKER))
+        && std::fs::read_to_string(install_dir.join(download::COMPLETE_MARKER))
             .ok()
             .as_deref()
             == Some(&marker)
@@ -271,30 +163,35 @@ fn install(selection: &Selection) -> Result<PathBuf, String> {
 
     let archive_path = root.join(format!(
         ".download-{}-{}.tar.gz",
-        selection.host.id,
-        std::process::id()
+        selection.version, selection.host.id
     ));
     let staging = root.join(format!(
         ".extract-{}-{}",
-        selection.host.id,
-        std::process::id()
+        selection.version, selection.host.id
     ));
-    remove_dir_if_exists(&staging)?;
-    remove_file_if_exists(&archive_path)?;
+    download::remove_dir_if_exists(&staging)?;
+    download::remove_file_if_exists(&archive_path)?;
 
+    let verify_attestation = attestation::available()?;
     let result = (|| {
-        download_and_verify(&selection.asset, &selection.sha256, &archive_path)?;
-        verify_attestation(&archive_path)?;
+        download::download_to_file(
+            std::slice::from_ref(&selection.asset),
+            &selection.sha256,
+            &archive_path,
+        )?;
+        if verify_attestation {
+            attestation::verify(&archive_path, &SIGNER, "refs/heads/main")?;
+        }
         std::fs::create_dir(&staging)
             .map_err(|e| format!("could not create {}: {e}", staging.display()))?;
-        extract(&archive_path, &staging)?;
+        download::extract_tar_gz(&archive_path, &staging)?;
         let extracted = find_toolchain_root(&staging)?;
 
         if let Some(parent) = install_dir.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
         }
-        remove_dir_if_exists(&install_dir)?;
+        download::remove_dir_if_exists(&install_dir)?;
         std::fs::rename(&extracted, &install_dir).map_err(|e| {
             format!(
                 "could not install {} as {}: {e}",
@@ -302,7 +199,7 @@ fn install(selection: &Selection) -> Result<PathBuf, String> {
                 install_dir.display()
             )
         })?;
-        std::fs::write(install_dir.join(COMPLETE_MARKER), &marker)
+        std::fs::write(install_dir.join(download::COMPLETE_MARKER), &marker)
             .map_err(|e| format!("could not mark {} complete: {e}", install_dir.display()))?;
         Ok(install_dir.clone())
     })();
@@ -310,161 +207,6 @@ fn install(selection: &Selection) -> Result<PathBuf, String> {
     let _ = std::fs::remove_file(&archive_path);
     let _ = std::fs::remove_dir_all(&staging);
     result
-}
-
-fn open_lock(path: &Path) -> Result<File, String> {
-    OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(path)
-        .map_err(|e| format!("could not open {}: {e}", path.display()))
-}
-
-fn cache_root() -> PathBuf {
-    cache_root_with(std::env::consts::OS, |name| std::env::var_os(name))
-}
-
-fn cache_root_with(os: &str, env: impl Fn(&str) -> Option<OsString>) -> PathBuf {
-    let absolute_env_path = |name| {
-        env(name)
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-    };
-    let cache_base = absolute_env_path("XDG_CACHE_HOME").or_else(|| match os {
-        "macos" => absolute_env_path("HOME").map(|home| home.join("Library/Caches")),
-        "windows" => absolute_env_path("LOCALAPPDATA")
-            .or_else(|| absolute_env_path("HOME").map(|home| home.join(".cache"))),
-        _ => absolute_env_path("HOME").map(|home| home.join(".cache")),
-    });
-
-    cache_base
-        .map(|base| base.join("cargo-ohos").join("ohos-llvm"))
-        .unwrap_or_else(|| {
-            env("CARGO_TARGET_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("target"))
-                .join("ohos-llvm")
-        })
-}
-
-fn download_and_verify(asset: &Asset, expected: &str, destination: &Path) -> Result<(), String> {
-    eprintln!(
-        "note: downloading prebuilt OpenHarmony LLVM asset `{}` (this is cached)",
-        asset.name
-    );
-    let response = request(&asset.browser_download_url)?;
-    let (_, body) = response.into_parts();
-    let mut reader = body.into_reader();
-    let mut file = File::create(destination)
-        .map_err(|e| format!("could not create {}: {e}", destination.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let count = reader
-            .read(&mut buffer)
-            .map_err(|e| format!("could not download `{}`: {e}", asset.name))?;
-        if count == 0 {
-            break;
-        }
-        file.write_all(&buffer[..count])
-            .map_err(|e| format!("could not write {}: {e}", destination.display()))?;
-        hasher.update(&buffer[..count]);
-    }
-    file.sync_all()
-        .map_err(|e| format!("could not finish {}: {e}", destination.display()))?;
-    let actual: String = hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    if actual != expected {
-        return Err(format!(
-            "SHA-256 mismatch for `{}`: expected {expected}, got {actual}",
-            asset.name
-        ));
-    }
-    Ok(())
-}
-
-fn verify_attestation(artifact: &Path) -> Result<(), String> {
-    verify_attestation_with(artifact, |command| command.output())
-}
-
-fn verify_attestation_with(
-    artifact: &Path,
-    mut run: impl FnMut(&mut Command) -> std::io::Result<Output>,
-) -> Result<(), String> {
-    let auth_output = match run(Command::new("gh")
-        .arg("auth")
-        .arg("status")
-        .arg("--active")
-        .arg("--hostname")
-        .arg("github.com"))
-    {
-        Ok(output) => output,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!(
-                "note: `gh` is not installed; skipping GitHub artifact attestation verification"
-            );
-            return Ok(());
-        }
-        Err(error) => return Err(format!("could not run `gh auth status`: {error}")),
-    };
-    if !auth_output.status.success() {
-        eprintln!(
-            "note: `gh` is not authenticated; skipping GitHub artifact attestation verification"
-        );
-        return Ok(());
-    }
-
-    let output = run(Command::new("gh")
-        .arg("attestation")
-        .arg("verify")
-        .arg(artifact)
-        .arg("--repo")
-        .arg(RELEASE_REPOSITORY)
-        .arg("--signer-workflow")
-        .arg(SIGNER_WORKFLOW)
-        .arg("--source-ref")
-        .arg("refs/heads/main")
-        .arg("--deny-self-hosted-runners"))
-    .map_err(|error| format!("could not run `gh attestation verify`: {error}"))?;
-    if !output.status.success() {
-        return Err(with_command_output(
-            format!(
-                "GitHub artifact attestation verification failed for {}",
-                artifact.display()
-            ),
-            &output.stdout,
-            &output.stderr,
-        ));
-    }
-    eprintln!("note: GitHub artifact attestation verified");
-    Ok(())
-}
-
-fn with_command_output(mut message: String, stdout: &[u8], stderr: &[u8]) -> String {
-    for (label, bytes) in [("stdout", stdout), ("stderr", stderr)] {
-        let text = String::from_utf8_lossy(bytes);
-        let text = text.trim();
-        if !text.is_empty() {
-            message.push_str(&format!("\n{label}:\n{text}"));
-        }
-    }
-    message
-}
-
-fn extract(archive_path: &Path, destination: &Path) -> Result<(), String> {
-    eprintln!("note: extracting {}", archive_path.display());
-    let file = File::open(archive_path)
-        .map_err(|e| format!("could not open {}: {e}", archive_path.display()))?;
-    let decoder = GzDecoder::new(file);
-    let mut archive = tar::Archive::new(decoder);
-    archive
-        .unpack(destination)
-        .map_err(|e| format!("could not extract {}: {e}", archive_path.display()))
 }
 
 fn find_toolchain_root(staging: &Path) -> Result<PathBuf, String> {
@@ -493,27 +235,13 @@ fn looks_like_toolchain(path: &Path) -> bool {
     path.join("bin").is_dir() && path.join("include").join("libcxx-ohos").is_dir()
 }
 
-fn remove_dir_if_exists(path: &Path) -> Result<(), String> {
-    match std::fs::remove_dir_all(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("could not remove {}: {e}", path.display())),
-    }
-}
-
-fn remove_file_if_exists(path: &Path) -> Result<(), String> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("could not remove {}: {e}", path.display())),
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+    use crate::download::{Asset, Release};
 
     static NEXT_TEMP_DIR: AtomicUsize = AtomicUsize::new(0);
 
@@ -541,21 +269,14 @@ mod tests {
         Release {
             tag_name: tag.to_owned(),
             draft: false,
+            body: None,
             assets: vec![Asset {
                 name: asset_name.to_owned(),
                 browser_download_url: "https://example.invalid/toolchain.tar.gz".to_owned(),
                 digest: Some(format!("sha256:{}", "a".repeat(64))),
+                size: 1024,
             }],
         }
-    }
-
-    #[test]
-    fn version_prefixes_match_at_component_boundaries() {
-        assert!(version_matches("19", "19.1.4-79830f"));
-        assert!(version_matches("19.1.4", "19.1.4-79830f"));
-        assert!(version_matches("19.1.4-79830f", "19.1.4-79830f"));
-        assert!(!version_matches("19", "190.0.0"));
-        assert!(!version_matches("19.1.5", "19.1.4-79830f"));
     }
 
     #[test]
@@ -581,6 +302,86 @@ mod tests {
     }
 
     #[test]
+    fn known_releases_pin_an_archive_per_host() {
+        let hosts = [
+            ("linux", "x86_64"),
+            ("macos", "aarch64"),
+            ("macos", "x86_64"),
+            ("windows", "x86_64"),
+        ];
+        let releases = known_releases();
+        assert!(!releases.is_empty());
+        for release in releases {
+            assert!(!release.draft, "{}", release.tag_name);
+            let version = release.tag_name.strip_prefix("toolchain-").unwrap();
+            for asset in &release.assets {
+                assert_eq!(
+                    asset.browser_download_url,
+                    format!(
+                        "https://github.com/openharmony-rs/ohos-llvm-toolchains/releases/download/{}/{}",
+                        release.tag_name, asset.name
+                    )
+                );
+                let (os, arch) = hosts
+                    .into_iter()
+                    .find(|&(os, arch)| {
+                        asset.name.starts_with(host(os, arch).unwrap().asset_prefix)
+                    })
+                    .unwrap_or_else(|| panic!("`{}` is for no supported host", asset.name));
+                let selection = select(known_releases(), version, os, arch).unwrap();
+                assert_eq!(selection.asset.name, asset.name);
+            }
+        }
+    }
+
+    #[test]
+    fn known_versions_need_no_lookup() {
+        for release in known_releases() {
+            let major = release
+                .tag_name
+                .strip_prefix("toolchain-")
+                .unwrap()
+                .split('.')
+                .next()
+                .unwrap();
+            let selection = select_known_or(major, "linux", "x86_64", || {
+                panic!("looked up the known version `{major}`")
+            })
+            .unwrap();
+            assert_eq!(selection.version.split('.').next(), Some(major));
+        }
+    }
+
+    #[test]
+    fn unknown_versions_are_looked_up() {
+        let selection = select_known_or("99", "linux", "x86_64", || {
+            Ok(vec![release(
+                "toolchain-99.1.0-online",
+                "clang_linux-x86_64-online.tar.gz",
+            )])
+        })
+        .unwrap();
+        assert_eq!(selection.version, "99.1.0-online");
+        assert_eq!(selection.asset.name, "clang_linux-x86_64-online.tar.gz");
+
+        let error =
+            select_known_or("99", "linux", "x86_64", || Err("offline".to_owned())).unwrap_err();
+        assert_eq!(error, "offline");
+    }
+
+    #[test]
+    fn unsupported_hosts_are_not_looked_up() {
+        let error = select_known_or("19", "linux", "aarch64", || {
+            panic!("looked up a toolchain for an unsupported host")
+        })
+        .unwrap_err();
+        assert!(
+            error.contains("not available for host linux-aarch64"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn rejects_assets_without_a_digest() {
         let mut release = release(
             "toolchain-19.1.4-79830f",
@@ -596,65 +397,6 @@ mod tests {
         assert!(validate_version("").is_err());
         assert!(validate_version("../../19").is_err());
         assert!(validate_version("19/latest").is_err());
-    }
-
-    #[test]
-    fn uses_shared_platform_cache_directories() {
-        let root = |os, variables: &[(&str, &Path)]| {
-            cache_root_with(os, |name| {
-                variables
-                    .iter()
-                    .find(|(key, _)| *key == name)
-                    .map(|(_, value)| value.as_os_str().to_owned())
-            })
-        };
-        let base = std::env::temp_dir().join("cargo-ohos-cache-root-test");
-        let xdg_cache = base.join("xdg-cache");
-        let linux_home = base.join("linux-home");
-        let macos_home = base.join("macos-home");
-        let local_app_data = base.join("local-app-data");
-
-        assert_eq!(
-            root("linux", &[("XDG_CACHE_HOME", &xdg_cache)]),
-            xdg_cache.join("cargo-ohos/ohos-llvm")
-        );
-        assert_eq!(
-            root("linux", &[("HOME", &linux_home)]),
-            linux_home.join(".cache/cargo-ohos/ohos-llvm")
-        );
-        assert_eq!(
-            root("macos", &[("HOME", &macos_home)]),
-            macos_home.join("Library/Caches/cargo-ohos/ohos-llvm")
-        );
-        assert_eq!(
-            root("windows", &[("LOCALAPPDATA", &local_app_data)]),
-            local_app_data.join("cargo-ohos/ohos-llvm")
-        );
-    }
-
-    #[test]
-    fn falls_back_to_the_project_cache_without_an_absolute_user_cache() {
-        let root = cache_root_with("linux", |name| match name {
-            "XDG_CACHE_HOME" => Some(OsString::from("relative-cache")),
-            "CARGO_TARGET_DIR" => Some(OsString::from("custom-target")),
-            _ => None,
-        });
-
-        assert_eq!(root, Path::new("custom-target/ohos-llvm"));
-    }
-
-    #[test]
-    fn includes_captured_command_output_in_errors() {
-        let message = with_command_output(
-            "verification failed".to_owned(),
-            b"attestation details\n",
-            b"verification error\n",
-        );
-
-        assert_eq!(
-            message,
-            "verification failed\nstdout:\nattestation details\nstderr:\nverification error"
-        );
     }
 
     #[test]
@@ -683,7 +425,7 @@ mod tests {
         }
         archive.into_inner().unwrap().finish().unwrap();
 
-        extract(&archive_path, &destination).unwrap();
+        download::extract_tar_gz(&archive_path, &destination).unwrap();
 
         assert_eq!(
             find_toolchain_root(&destination).unwrap(),
