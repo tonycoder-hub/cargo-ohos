@@ -1,5 +1,68 @@
 # Changelog
 
+## Unreleased
+
+- Downloads prefer post-quantum key exchange (X25519MLKEM768), using the aws-lc-rs TLS provider instead of ring.
+- Autodetect the OpenHarmony / DevEco SDK on Windows when `--sdk` and the
+  usual environment variables are unset, using the standard DevEco Studio
+  install locations.
+
+## 0.3.7
+
+- Downloads trust the operating system's root certificates instead of only the bundled Mozilla roots, so they work behind TLS-intercepting proxies whose CA the system trusts.
+
+## 0.3.6
+
+- `--download-prebuilt` picks from the LLVM releases built into cargo-ohos and needs no network for a cached toolchain; only unknown versions are looked up on GitHub.
+
+## 0.3.5
+
+- On Windows, `LIBCLANG_PATH` no longer points at a toolchain's `lib` directory when that only holds the import library `libclang.dll.a`.
+- The emulator images move to harmony-contrib/ohos-qemu v20261107; older instances need `cargo ohos emulator reset`.
+- The emulator's `/data` is 8 GiB instead of 2 GiB; `cargo ohos emulator start --data-size <GIB>` picks another size.
+
+## 0.3.4
+
+- Add `cargo ohos init emulator` to download an OpenHarmony 7.0 QEMU image of
+  harmony-contrib/ohos-qemu, pinned by release tag and SHA-256, and
+  `cargo ohos emulator start|stop|status|reset|delete` to run it with the host's QEMU.
+- `cargo ohos run`/`test`/`bench` run on the running emulator of the target's architecture when
+  no device is selected, ask which device to use when several can run the binaries, and take
+  `--emulator[=NAME]` to start and use one explicitly.
+- `cargo ohos <cargo command> --manifest-path <path>` now works outside the project's directory.
+
+## 0.3.3
+
+- Add `cargo ohos init sdk --version <VERSION>` to download and cache the OpenHarmony SDK from
+  the `openharmony-rs/ohos-sdk` mirror. The archive is checked against published sha256 checksum, and against the mirror's build provenance attestation (requires `gh`).
+  Releases after 7.0 require attestation when `gh` is installed.
+  `--components` selects which SDK components to install and defaults to `all`, since hvigor
+  refuses to build unless every component is present; `--components native,toolchains` is enough
+  for a cross-compile and about a gigabyte smaller.
+  The SDK can also be selected by OpenHarmony API level with `--api`, and `--list` prints the
+  versions the mirror publishes.
+- SDK discovery falls back to the newest SDK downloaded by `cargo ohos init sdk` when neither
+  `--sdk` nor any of the SDK environment variables is set.
+- cmake-rs builds now use Ninja (from the SDK), unless the `CMAKE_GENERATOR`
+  variable is set.
+  The `sdk` JSON object gained `ninja`.
+  Users may need to `cargo clean` once after upgrading.
+- Releases come with prebuilt binaries for Linux, Apple Silicon macOS and x86_64 Windows, which
+  `cargo binstall cargo-ohos` installs.
+
+## 0.3.2
+
+- The JSON output has a new `runtime_libraries` array listing the toolchain libraries an
+  application may need to bundle. Please check the Readme for more details and limitations.
+- The `toolchain` JSON object gained `root` and `external`.
+- `cargo ohos test`/`run`/`bench` support sending required toolchain libraries to the device.
+- `cargo ohos test`/`run`/`bench` now require `ohos-test-runner` 0.1.5 or newer.
+
+## 0.3.1
+
+- Add progressbar (with `indicatif`) for `--download-prebuilt`.
+- Validate `libclang` directory
+
 ## 0.3.0
 
 - Always generate the cmake toolchain wrapper and set `OHOS_ARCH` in it, so
